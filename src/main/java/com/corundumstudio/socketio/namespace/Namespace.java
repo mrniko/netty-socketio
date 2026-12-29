@@ -41,6 +41,11 @@ public class Namespace implements SocketIONamespace {
 
     public static final String DEFAULT_NAME = "";
 
+    private static final class Membership<V> {
+        final Set<V> values = Collections.newSetFromMap(PlatformDependent.<V, Boolean>newConcurrentHashMap());
+        volatile boolean retiring;
+    }
+
     private final ScannerEngine engine = new ScannerEngine();
     private final ConcurrentMap<String, EventEntry<?>> eventListeners = PlatformDependent.newConcurrentHashMap();
     private final Queue<ConnectListener> connectListeners = new ConcurrentLinkedQueue<ConnectListener>();
@@ -52,8 +57,8 @@ public class Namespace implements SocketIONamespace {
     private final Queue<AuthTokenListener> authDataInterceptors = new ConcurrentLinkedQueue<>();
 
     private final Map<UUID, SocketIOClient> allClients = PlatformDependent.newConcurrentHashMap();
-    private final ConcurrentMap<String, Set<UUID>> roomClients = PlatformDependent.newConcurrentHashMap();
-    private final ConcurrentMap<UUID, Set<String>> clientRooms = PlatformDependent.newConcurrentHashMap();
+    private final ConcurrentMap<String, Membership<UUID>> roomClients = PlatformDependent.newConcurrentHashMap();
+    private final ConcurrentMap<UUID, Membership<String>> clientRooms = PlatformDependent.newConcurrentHashMap();
 
     private final String name;
     private final AckMode ackMode;
@@ -200,8 +205,8 @@ public class Namespace implements SocketIONamespace {
     }
 
     public void onConnect(SocketIOClient client) {
-        if (roomClients.containsKey(getName()) &&
-                roomClients.get(getName()).contains(client.getSessionId())) {
+        Membership<UUID> members = roomClients.get(getName());
+        if (members != null && members.values.contains(client.getSessionId())) {
             return;
         }
 
@@ -336,20 +341,19 @@ public class Namespace implements SocketIONamespace {
         }
     }
 
-    private <K, V> void join(ConcurrentMap<K, Set<V>> map, K key, V value) {
-        Set<V> clients = map.get(key);
-        if (clients == null) {
-            clients = Collections.newSetFromMap(PlatformDependent.<V, Boolean>newConcurrentHashMap());
-            Set<V> oldClients = map.putIfAbsent(key, clients);
-            if (oldClients != null) {
-                clients = oldClients;
-            }
-        }
-        clients.add(value);
-        // object may be changed due to other concurrent call
-        if (clients != map.get(key)) {
-            // re-join if queue has been replaced
-            join(map, key, value);
+    private <K, V> void join(ConcurrentMap<K, Membership<V>> map, K key, V value) {
+        Membership<V> members = map.computeIfAbsent(key, k -> new Membership<>());
+        members.values.add(value);
+        // Check after the add. A leave can decide to remove this entry while it is still visible.
+        // Reapply the join under the key's lock if cleanup is in progress or the entry changed.
+        if (members.retiring || map.get(key) != members) {
+            map.compute(key, (k, current) -> {
+                if (current == null) {
+                    current = new Membership<>();
+                }
+                current.values.add(value);
+                return current;
+            });
         }
     }
 
@@ -370,15 +374,26 @@ public class Namespace implements SocketIONamespace {
         storeFactory.pubSubStore().publish(PubSubType.BULK_LEAVE, new BulkJoinLeaveMessage(sessionId, rooms, getName()));
     }
 
-    private <K, V> void leave(ConcurrentMap<K, Set<V>> map, K room, V sessionId) {
-        Set<V> clients = map.get(room);
-        if (clients == null) {
+    private <K, V> void leave(ConcurrentMap<K, Membership<V>> map, K key, V value) {
+        Membership<V> members = map.get(key);
+        if (members == null) {
             return;
         }
-        clients.remove(sessionId);
-
-        if (clients.isEmpty()) {
-            map.remove(room, Collections.emptySet());
+        members.values.remove(value);
+        if (members.values.isEmpty()) {
+            map.computeIfPresent(key, (k, current) -> {
+                // A delayed leave must not remove a replacement, even if both sets are empty.
+                if (current != members) {
+                    return current;
+                }
+                // Mark before the final empty check so a later add cannot go unnoticed.
+                current.retiring = true;
+                if (current.values.isEmpty()) {
+                    return null;
+                }
+                current.retiring = false;
+                return current;
+            });
         }
     }
 
@@ -388,11 +403,11 @@ public class Namespace implements SocketIONamespace {
     }
 
     public Set<String> getRooms(SocketIOClient client) {
-        Set<String> res = clientRooms.get(client.getSessionId());
+        Membership<String> res = clientRooms.get(client.getSessionId());
         if (res == null) {
             return Collections.emptySet();
         }
-        return Collections.unmodifiableSet(res);
+        return Collections.unmodifiableSet(res.values);
     }
 
     public Set<String> getRooms() {
@@ -400,14 +415,14 @@ public class Namespace implements SocketIONamespace {
     }
 
     public Iterable<SocketIOClient> getRoomClients(String room) {
-        Set<UUID> sessionIds = roomClients.get(room);
+        Membership<UUID> sessionIds = roomClients.get(room);
 
         if (sessionIds == null) {
             return Collections.emptyList();
         }
 
         List<SocketIOClient> result = new ArrayList<SocketIOClient>();
-        for (UUID sessionId : sessionIds) {
+        for (UUID sessionId : sessionIds.values) {
             SocketIOClient client = allClients.get(sessionId);
             if(client != null) {
                 result.add(client);
@@ -417,8 +432,8 @@ public class Namespace implements SocketIONamespace {
     }
 
     public int getRoomClientsInCluster(String room) {
-        Set<UUID> sessionIds = roomClients.get(room);
-        return sessionIds == null ? 0 : sessionIds.size();
+        Membership<UUID> sessionIds = roomClients.get(room);
+        return sessionIds == null ? 0 : sessionIds.values.size();
     }
 
     @Override
